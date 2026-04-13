@@ -59,6 +59,23 @@ resource "aws_s3_bucket_public_access_block" "pipeline" {
   restrict_public_buckets = true
 }
 
+resource "aws_s3_bucket_lifecycle_configuration" "pipeline" {
+  bucket = aws_s3_bucket.pipeline.id
+
+  rule {
+    id     = "expire-old-versions"
+    status = "Enabled"
+
+    noncurrent_version_expiration {
+      noncurrent_days = 90
+    }
+
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 7
+    }
+  }
+}
+
 # ─────────────────────────────────────────
 # IAM Role — Lambda execution
 # ─────────────────────────────────────────
@@ -89,15 +106,17 @@ resource "aws_iam_role_policy_attachment" "lambda_basic_logs" {
 
 data "aws_iam_policy_document" "lambda_s3_access" {
   statement {
-    actions = [
-      "s3:GetObject",
-      "s3:PutObject",
-      "s3:ListBucket",
-    ]
+    sid     = "AllowObjectAccess"
+    actions = ["s3:GetObject", "s3:PutObject"]
     resources = [
-      aws_s3_bucket.pipeline.arn,
       "${aws_s3_bucket.pipeline.arn}/*",
     ]
+  }
+
+  statement {
+    sid       = "AllowBucketList"
+    actions   = ["s3:ListBucket"]
+    resources = [aws_s3_bucket.pipeline.arn]
   }
 }
 
@@ -123,12 +142,20 @@ resource "aws_lambda_function" "pipeline" {
   timeout     = 300
   memory_size = 512
 
+  # Limit concurrent executions to prevent runaway invocations
+  reserved_concurrent_executions = 10
+
+  # Enable X-Ray tracing for observability
+  tracing_config {
+    mode = "Active"
+  }
+
   environment {
     variables = {
-      ENVIRONMENT    = var.environment
-      S3_BUCKET      = aws_s3_bucket.pipeline.id
-      NUM_WORKERS    = "4"
-      BATCH_SIZE     = "20"
+      ENVIRONMENT = var.environment
+      S3_BUCKET   = aws_s3_bucket.pipeline.id
+      NUM_WORKERS = "4"
+      BATCH_SIZE  = "20"
     }
   }
 
@@ -141,4 +168,9 @@ resource "aws_lambda_function" "pipeline" {
 resource "aws_cloudwatch_log_group" "lambda" {
   name              = "/aws/lambda/${aws_lambda_function.pipeline.function_name}"
   retention_in_days = 14
+
+  tags = {
+    Project     = "genomic-pipeline"
+    Environment = var.environment
+  }
 }
